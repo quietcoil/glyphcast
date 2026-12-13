@@ -7,9 +7,12 @@
 //!            the ink in each of the cell's 2x3 regions. The cell's are the image's tone there,
 //!            with its contrast inside the cell pushed (`shape`), so a dark top-left corner
 //!            asks for a glyph with its ink bottom-right, and the edge of a shape stays sharp
-//!            instead of being averaged into one gray. A flat cell asks for an even glyph
-//!            (`:`, `%`), not a band (`=`), so flat areas don't turn into stripes. Optionally the
-//!            tone error is diffused to the next fill cells (Floyd-Steinberg, serpentine)
+//!            instead of being averaged into one gray. Shape only counts on real edges (the
+//!            gradient at cell scale): matched by shape, mere texture (foliage, brush strokes)
+//!            turns into a soup of odd glyphs. Off edges, glyphs that join their neighbours
+//!            into lines (`\\\\`, `))))`, `----`) are avoided in favour of compact ones
+//!            (`: + x %`) that repeat as an even texture. Optionally the tone error is diffused
+//!            to the next fill cells (Floyd-Steinberg, serpentine)
 
 use crate::analyze::Field;
 use crate::atlas::{region_means, Atlas, REGIONS};
@@ -154,6 +157,12 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
         })
         .collect();
 
+    // how much each cell is on a real edge (0..1): gradient at cell scale, against the image's
+    // own strong edges. Texture inside a cell (foliage, grain, brush strokes) doesn't count:
+    // matched by shape, it turns into a soup of odd glyphs
+    let strong = crate::analyze::percentile(edge, 0.9).max(1e-4);
+    let on_edge: Vec<f32> = edge.iter().map(|e| ((e / strong - 0.25) / 0.6).clamp(0.0, 1.0)).collect();
+
     // fill: nearest glyph in shape; outline cells neither take nor pass error
     let fills: Vec<usize> = (0..atlas.glyphs.len()).filter(|&g| !atlas.glyphs[g].line).collect();
     let mut t = vec![0.0f32; cols * rows];
@@ -171,15 +180,17 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
             let grain = p.grain * (hash(x as u32, y as u32) - 0.5);
             let w = want_i.map(|v| (v + t[i] + grain).clamp(0.0, 1.2));
             let wm = w.iter().sum::<f32>() / REGIONS as f32;
-            // density always; where the ink sits as much as the cell really has a shape. A
-            // flat cell still slightly prefers even glyphs over bands like `=`
-            let lambda = 0.15 + p.shape * spread;
+            // density always; where the ink sits, as much as the cell has a shape *and* sits on
+            // a real edge. Off edges, glyphs that join their neighbours into lines are avoided
+            let k = on_edge[i];
+            let lambda = p.shape * spread * k;
+            let flat = 0.25 * (1.0 - k);
             let gap = |g: usize| {
                 let gl = &atlas.glyphs[g];
                 let dev = (0..REGIONS)
                     .map(|k| ((w[k] - wm) - (gl.regions[k] - gl.density)).powi(2))
                     .sum::<f32>();
-                (wm - gl.density).powi(2) * REGIONS as f32 + lambda * dev
+                (wm - gl.density).powi(2) * REGIONS as f32 + lambda * dev + flat * gl.link
             };
             let best = *fills.iter().min_by(|&&a, &&b| gap(a).total_cmp(&gap(b))).unwrap();
             choice[i] = best;

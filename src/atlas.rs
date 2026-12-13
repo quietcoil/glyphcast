@@ -17,6 +17,10 @@ pub struct Glyph {
     /// Mean coverage of each of the cell's 2x3 regions, on the same scale as `density`:
     /// where in the cell the ink is. Fill glyphs are matched on this.
     pub regions: [f32; REGIONS],
+    /// Share of the ink near the cell's borders (0..1). Repeated cell after cell, such a glyph
+    /// joins its neighbours into lines (`\\\\`, `))))`, `----`): fine on an edge, wrong on a
+    /// flat area, which wants compact marks (`: + * x %`) that repeat as an even texture.
+    pub link: f32,
 }
 
 /// The cell is split in 2 columns x 3 rows (cells are about twice as tall as wide).
@@ -60,7 +64,7 @@ impl Atlas {
         let mut push = |c: char, line: bool, cov: Vec<f32>| {
             // two characters that render the same add nothing but ties
             if !glyphs.iter().any(|g| g.line == line && g.cov == cov) {
-                glyphs.push(Glyph { ch: c, line, cov, density: 0.0, shape: Vec::new(), regions: [0.0; REGIONS] });
+                glyphs.push(Glyph { ch: c, line, cov, density: 0.0, shape: Vec::new(), regions: [0.0; REGIONS], link: 0.0 });
             }
         };
         push(' ', false, vec![0.0; cw * ch]);
@@ -90,6 +94,17 @@ impl Atlas {
         for g in &mut glyphs {
             let m = mean(&g.cov);
             g.density = m / max_d;
+            let (mut rim, mut all) = (0.0f32, 0.0f32);
+            for y in 0..ch {
+                for x in 0..cw {
+                    let v = g.cov[y * cw + x];
+                    all += v;
+                    if x * 5 < cw || x * 5 >= cw * 4 || y * 4 < ch || y * 4 >= ch * 3 {
+                        rim += v;
+                    }
+                }
+            }
+            g.link = if all > 0.0 { rim / all } else { 0.0 };
             g.regions = region_means(|x, y| g.cov[y * cw + x], cw, ch).map(|r| r / max_d);
             let mut s: Vec<f32> = g.cov.iter().map(|v| v - m).collect();
             let norm = s.iter().map(|v| v * v).sum::<f32>().sqrt();
