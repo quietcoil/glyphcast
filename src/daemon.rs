@@ -98,8 +98,33 @@ struct App {
     intro: bool,
 }
 
+/// Appends a line to $XDG_STATE_HOME/glyphcast/log (the daemon usually has no terminal).
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let Some(p) = State::path().map(|p| p.with_file_name("log")) else { return };
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    // keep it small: start over past 256 KiB
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "[{t}] {msg}");
+    }
+}
+
 pub fn run(opts: Options) -> Result<()> {
+    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    let r = serve(opts);
+    if let Err(e) = &r {
+        log(&format!("exit: {e:#}"));
+    }
+    r
+}
+
+fn serve(opts: Options) -> Result<()> {
     let listener = ipc::listen()?;
+    log(&format!("started (pid {})", std::process::id()));
     let saved = State::load();
     let conn = Connection::connect_to_env().context("no Wayland compositor")?;
     let (globals, queue) = registry_queue_init(&conn)?;
@@ -175,7 +200,7 @@ impl App {
                             self.show(i);
                         }
                     }
-                    Err(e) => eprintln!("glyphcast: {e}"),
+                    Err(e) => log(&format!("build failed: {e}")),
                 }
             }
         }
@@ -189,8 +214,11 @@ impl App {
                 if !p.is_file() {
                     return Err(anyhow!("not a file: {}", p.display()));
                 }
-                self.wallpaper = Some(p);
-                self.reset();
+                // the same one again (mi-shell syncs it on every load): nothing to print
+                if self.wallpaper.as_ref() != Some(&p) {
+                    self.wallpaper = Some(p);
+                    self.reset();
+                }
             }
             "toggle" => self.set_mode(self.mode.other()),
             "ascii" => self.set_mode(Mode::Ascii),
@@ -315,7 +343,7 @@ impl App {
             Some(k) => s.buffers.swap_remove(k),
             None => match self.pool.create_buffer(s.w as i32, s.h as i32, stride, wl_shm::Format::Xrgb8888) {
                 Ok((b, _)) => b,
-                Err(e) => return eprintln!("glyphcast: no buffer: {e}"),
+                Err(e) => return log(&format!("no buffer: {e}")),
             },
         };
         if let Some(bytes) = self.pool.canvas(&buf) {

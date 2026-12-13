@@ -1,5 +1,5 @@
 //! Control socket: one line in, one line out.
-//!   set <path>       print a new wallpaper, in the current mode
+//!   set <path>       print a new wallpaper, in the current mode (the current one: nothing)
 //!   toggle | ascii | normal
 //!   accent #rrggbb   color of the nozzle
 //!   redraw           print the current one again

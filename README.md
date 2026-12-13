@@ -13,7 +13,9 @@ glyphcast ascii | normal | redraw | status
 glyphcast accent '#d71921'             # nozzle color (e.g. follow your theme)
 ```
 
-It remembers the last wallpaper and mode (`$XDG_STATE_HOME/glyphcast/state`).
+It remembers the last wallpaper and mode (`$XDG_STATE_HOME/glyphcast/state`) and logs errors
+next to it (`log`). `set` with the wallpaper already shown does nothing, so a shell can sync it
+freely.
 
 ## The ASCII art
 
