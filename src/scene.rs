@@ -52,6 +52,8 @@ pub struct Style {
     pub glow: f32,
     /// The image itself, blurred, under the glyphs at this brightness (0 = pure black).
     pub ghost: f32,
+    /// Darkens toward the corners (0 = none, 1 = black corners): the eye goes to the center.
+    pub vignette: f32,
 }
 
 pub struct Scene {
@@ -114,9 +116,10 @@ impl Scene {
 /// dim, underneath. The bloom is what makes it read as lit characters rather than print;
 /// the ghost gives depth and keeps the picture readable between the glyphs.
 fn light(glyphs: RgbImage, image: &RgbImage, cell: f32, style: &Style) -> RgbImage {
-    if style.glow <= 0.0 && style.ghost <= 0.0 {
+    if style.glow <= 0.0 && style.ghost <= 0.0 && style.vignette <= 0.0 {
         return glyphs;
     }
+    let (w, h) = (glyphs.width() as f32, glyphs.height() as f32);
     let bloom = (style.glow > 0.0).then(|| imageops::fast_blur(&glyphs, cell * 0.6));
     let ghost = (style.ghost > 0.0).then(|| imageops::fast_blur(image, cell * 1.5));
     let mut out = glyphs;
@@ -129,6 +132,12 @@ fn light(glyphs: RgbImage, image: &RgbImage, cell: f32, style: &Style) -> RgbIma
             if let Some(g) = &ghost {
                 // under the glyphs only where they leave it dark
                 v += g.get_pixel(x, y)[c] as f32 * style.ghost * (1.0 - px[c] as f32 / 255.0);
+            }
+            if style.vignette > 0.0 {
+                // elliptical, flat in the middle, falling off over the outer third
+                let (dx, dy) = ((x as f32 / w - 0.5) * 2.0, (y as f32 / h - 0.5) * 2.0);
+                let r = ((dx * dx + dy * dy).sqrt() - 0.45).max(0.0) / 0.95;
+                v *= 1.0 - style.vignette * (r * r * (3.0 - 2.0 * r)).min(1.0);
             }
             px[c] = v.min(255.0) as u8;
         }

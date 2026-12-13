@@ -3,12 +3,16 @@
 //!   outline  cells on the image's contours (order::outline_mask) get a line glyph: the one
 //!            whose shape best correlates with the edge running through the cell, so a
 //!            diagonal draws `/`, a curve `(`, a horizon `_`
-//!   fill     every other cell gets the fill glyph closest to its tone; the tone error is
-//!            diffused to the next fill cells (Floyd-Steinberg, serpentine), so gradients
-//!            keep their brightness with only a handful of densities
+//!   fill     every other cell gets the fill glyph closest to it in shape: both are 6 numbers,
+//!            the ink in each of the cell's 2x3 regions. The cell's are the image's tone there,
+//!            with its contrast inside the cell pushed (`shape`), so a dark top-left corner
+//!            asks for a glyph with its ink bottom-right, and the edge of a shape stays sharp
+//!            instead of being averaged into one gray. A flat cell asks for an even glyph
+//!            (`:`, `%`), not a band (`=`), so flat areas don't turn into stripes. Optionally the
+//!            tone error is diffused to the next fill cells (Floyd-Steinberg, serpentine)
 
 use crate::analyze::Field;
-use crate::atlas::Atlas;
+use crate::atlas::{region_means, Atlas, REGIONS};
 use crate::order;
 use image::RgbImage;
 use rayon::prelude::*;
@@ -39,6 +43,12 @@ pub struct Params {
     /// Tones below this become empty cells: figure and ground separate, dark areas rest.
     pub black: f32,
     pub gamma: f32,
+    /// How much the contrast inside a cell is pushed before matching its shape
+    /// (0 = match on tone only, like a plain density ramp).
+    pub shape: f32,
+    /// Random jitter of each cell's tone, so flat areas get a texture of neighbouring glyphs
+    /// instead of rows of the same one.
+    pub grain: f32,
     pub color: ColorMode,
     /// Multiplies saturation before coloring.
     pub saturation: f32,
@@ -55,6 +65,8 @@ impl Default for Params {
             detail: 0.8,
             black: 0.12,
             gamma: 0.7,
+            shape: 1.0,
+            grain: 0.12,
             color: ColorMode::Color,
             saturation: 1.0,
             bg: 0.0,
@@ -119,9 +131,32 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
         *out = *lines.iter().max_by(|&&a, &&b| dot(a).total_cmp(&dot(b))).unwrap();
     });
 
-    // fill: tone with error diffusion; outline cells neither take nor pass error
+    // fill: what each cell asks for, region by region, and how much shape it really has
+    let want: Vec<([f32; REGIONS], f32)> = (0..cols * rows)
+        .into_par_iter()
+        .map(|i| {
+            let (cx, cy) = (i % cols, i / cols);
+            let t = tone[i];
+            let r = region_means(|x, y| f.tone[(cy * ch + y) * f.w + cx * cw + x], cw, ch);
+            let mx = r.iter().copied().fold(0.0, f32::max);
+            let mn = r.iter().copied().fold(1.0, f32::min);
+            if p.shape <= 0.0 || mx < 1e-3 || t <= 0.0 {
+                return ([t; REGIONS], 0.0);
+            }
+            // relative to the cell's own range, contrast pushed, then back to its tone: the
+            // mean stays what shape_tone decided, the regions say where the ink goes. A cell
+            // that is flat stays flat (the spread is scaled by how much there really is)
+            let spread = ((mx - mn) / mx).min(1.0);
+            let k = 1.0 + 2.0 * p.shape * spread;
+            let rel = r.map(|v| (v / mx).max(0.0).powf(k));
+            let m = rel.iter().sum::<f32>() / REGIONS as f32;
+            (rel.map(|v| (v * t / m.max(1e-4)).min(1.2)), spread)
+        })
+        .collect();
+
+    // fill: nearest glyph in shape; outline cells neither take nor pass error
     let fills: Vec<usize> = (0..atlas.glyphs.len()).filter(|&g| !atlas.glyphs[g].line).collect();
-    let mut t = tone.clone();
+    let mut t = vec![0.0f32; cols * rows];
     for y in 0..rows {
         let ltr = y % 2 == 0;
         for k in 0..cols {
@@ -130,11 +165,25 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
             if mask[i] {
                 continue;
             }
-            let v = t[i].clamp(0.0, 1.0);
-            let gap = |g: usize| (v - atlas.glyphs[g].density).abs();
+            // tone: the cell's own, a little grain (so a flat area is a texture, not rows of
+            // one glyph), and the error carried from the neighbours
+            let (want_i, spread) = want[i];
+            let grain = p.grain * (hash(x as u32, y as u32) - 0.5);
+            let w = want_i.map(|v| (v + t[i] + grain).clamp(0.0, 1.2));
+            let wm = w.iter().sum::<f32>() / REGIONS as f32;
+            // density always; where the ink sits as much as the cell really has a shape. A
+            // flat cell still slightly prefers even glyphs over bands like `=`
+            let lambda = 0.15 + p.shape * spread;
+            let gap = |g: usize| {
+                let gl = &atlas.glyphs[g];
+                let dev = (0..REGIONS)
+                    .map(|k| ((w[k] - wm) - (gl.regions[k] - gl.density)).powi(2))
+                    .sum::<f32>();
+                (wm - gl.density).powi(2) * REGIONS as f32 + lambda * dev
+            };
             let best = *fills.iter().min_by(|&&a, &&b| gap(a).total_cmp(&gap(b))).unwrap();
             choice[i] = best;
-            let err = (v - atlas.glyphs[best].density) * p.dither;
+            let err = (wm - grain - atlas.glyphs[best].density) * p.dither;
             let fwd: isize = if ltr { 1 } else { -1 };
             for (dx, dy, w) in [(fwd, 0, 7.0), (-fwd, 1, 3.0), (0, 1, 5.0), (fwd, 1, 1.0)] {
                 let nx = x as isize + dx;
@@ -214,6 +263,15 @@ fn style(px: [f32; 3], v: f32, p: &Params) -> [f32; 3] {
             })
         }
     }
+}
+
+/// Deterministic white noise in 0..1 per cell.
+fn hash(x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFFFF) as f32 / 65535.0
 }
 
 fn to_u8(c: [f32; 3]) -> [u8; 3] {

@@ -51,10 +51,11 @@ struct StyleArgs {
     /// Font file (default: fc-match "JetBrainsMono Nerd Font:style=Bold", then "monospace")
     #[arg(long)]
     font: Option<PathBuf>,
-    #[arg(long, default_value_t = 13.0)]
+    /// Font size in px: smaller is more detail, larger reads more as characters
+    #[arg(long, default_value_t = 11.0)]
     font_size: f32,
-    /// Fill characters: ramp, dense, blocks, dots, or a literal list
-    #[arg(long, default_value = "ramp")]
+    /// Fill characters: shapes, ramp, dense, blocks, dots, or a literal list
+    #[arg(long, default_value = "shapes")]
     fill: String,
     /// Outline characters: lines, rich, box, none, or a literal list
     #[arg(long, default_value = "lines")]
@@ -75,6 +76,12 @@ struct StyleArgs {
     black: f32,
     #[arg(long, default_value_t = 0.7)]
     gamma: f32,
+    /// How much the shape inside each cell steers the glyph (0 = brightness only)
+    #[arg(long, default_value_t = 1.0)]
+    shape: f32,
+    /// Tone jitter per cell: flat areas become a texture, not rows of one glyph
+    #[arg(long, default_value_t = 0.12)]
+    grain: f32,
     #[arg(long, default_value_t = 1.0)]
     saturation: f32,
     /// Fill each cell's background with its dimmed color, 0..1 (0 = black)
@@ -84,8 +91,11 @@ struct StyleArgs {
     #[arg(long, default_value_t = 0.45)]
     glow: f32,
     /// The image, blurred and dim, under the glyphs; 0 = pure black
-    #[arg(long, default_value_t = 0.12)]
+    #[arg(long, default_value_t = 0.3)]
     ghost: f32,
+    /// Darker corners, so the eye goes to the center; 0 = none
+    #[arg(long, default_value_t = 0.35)]
+    vignette: f32,
 }
 
 impl StyleArgs {
@@ -102,6 +112,8 @@ impl StyleArgs {
                 detail: self.detail,
                 black: self.black,
                 gamma: self.gamma,
+                shape: self.shape,
+                grain: self.grain,
                 color: self.color,
                 saturation: self.saturation,
                 bg: self.bg,
@@ -115,6 +127,7 @@ impl StyleArgs {
             line_amount: 0.14,
             glow: self.glow,
             ghost: self.ghost,
+            vignette: self.vignette,
         })
     }
 }
