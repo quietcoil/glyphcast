@@ -1,0 +1,18 @@
+[package]
+name = "glyphcast"
+version = "0.1.0"
+edition = "2021"
+description = "Image to colored ASCII art that matches glyph shapes, not just brightness"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+rayon = "1"
+terminal_size = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
