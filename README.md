@@ -70,6 +70,7 @@ Without the daemon:
 
 ```sh
 glyphcast render wall.jpg ascii.png             # a still (e.g. for a lock screen)
+glyphcast render wall.jpg ascii.png --txt art.txt       # plus the characters as text
 glyphcast preview wall.jpg print.gif            # record the printing as a GIF
 glyphcast render wall.jpg ascii.png --order order.png   # plus the print order map
 ```
@@ -81,7 +82,9 @@ The image is cut into a grid of character cells, and every cell goes into one of
 **1. Outlines.** Edges are found like Canny, on the cell grid: direction from the structure
 tensor, thinned to one cell across, joined by hysteresis so strokes stay long and connected,
 short ones dropped. Each outline cell gets the line glyph whose rasterized shape correlates
-best with the edge running through it, so a diagonal draws `/`, a curve `(`, a horizon `_`.
+best with the edge running through it, so a diagonal draws `/`, a curve `(`, a horizon `_`,
+in the color and brightness of the contour's light side (a contour parts a light area from
+a dark one; their average would be mud).
 
 **2. Fill.** Every other cell. A cell and each glyph are described by 6 numbers, the ink in a
 2 × 3 split of the cell, and matched on them:
@@ -98,25 +101,35 @@ Before matching, tones get local contrast (shapes read in flat or dark images), 
 point (dark areas rest) and a little grain (flat areas become a texture, not rows of one
 glyph). Glyphs are rasterized from the real font at the real cell size, so matching happens
 on what is actually drawn. Color is sampled under each glyph's strokes and keeps the image's
-hue, letting dull areas go gray.
+hue. A glyph already carries the tone in its ink, so its color only makes up part of the
+difference instead of repeating the tone a second time (which sinks the midtones).
 
 **The print order** comes from the same grid: a pen traces each outline, moving to the
 nearest next one with as little turning as possible; then the fill grows outward from those
 lines in rings, at an even pace. The plain image is printed the same way on a 3 px grid.
 
-### Measured, not eyeballed
+### Tuned on real images, checked on others
 
-Changes to the algorithm are scored on 12 varied images (anime, painting, photos, abstract,
-3D, a synthetic test chart): SSIM against the original at viewing distance and at the scale
-of one character, the share of the image's light that survives, and how much the two most
-used glyphs dominate (a sign of monotony or glyph soup).
+The algorithm is scored on 48 varied images: Wikimedia Commons featured pictures
+(landscapes, portraits, architecture, paintings, food, astronomy, night, macro, black and
+white) plus anime and abstract wallpapers and a synthetic test chart. The score combines
+SSIM against the original at viewing distance and at the scale of one character, hue and
+chroma error in Lab, the share of light that survives, and a penalty when two glyphs take
+over the image (monotony or glyph soup).
 
-| fill | SSIM, viewing distance | SSIM, one character | light kept |
-|---|---|---|---|
-| by brightness only | 0.897 | 0.704 | 43 % |
-| **by shape, gated by edges** (current) | **0.912** | **0.732** | **57 %** |
+The tone and color parameters were tuned by coordinate descent on 32 of the images, then
+checked on the other 16, which the tuning never saw. Style choices (outlines, shape on edges,
+compact marks off edges) are design, not tuned: left free, the optimizer drops outlines and
+shape altogether, since plain mosaic resembles the photo most, and that is not the point.
 
-Better or equal on every image of the set, at the same speed (≈ 0.75 s for a 1080p scene).
+On the 16 unseen images:
+
+| | SSIM, viewing distance | SSIM, one character | chroma kept | light kept |
+|---|---|---|---|---|
+| before tuning | 0.915 | 0.659 | 60 % | 60 % |
+| **now** | **0.927** | **0.677** | **62 %** | **60 %** |
+
+Hue is kept almost exactly (0.997 cosine similarity). A 1080p scene takes ≈ 0.75 s.
 
 ## ✦ Options
 
@@ -126,17 +139,18 @@ Style (for `daemon`, `render` and `preview`):
 |---|---|---|
 | `--fill` | `shapes` | `shapes`, `ramp`, `dense`, `blocks`, `dots`, or literal characters |
 | `--shape` | `1` | how much the shape of an edge steers its glyph; `0` = brightness only |
-| `--grain` | `0.12` | tone jitter per cell: flat areas become a texture, not rows of one glyph |
+| `--grain` | `0.06` | tone jitter per cell: flat areas become a texture, not rows of one glyph |
 | `--lines` | `lines` | `lines`, `rich`, `box`, `none`, or literal characters |
 | `--color` | `color` | `color`, `raw`, `mono`, `red` (grays, red only where the image is red) |
 | `--outline` | `0.12` | share of cells that may be outline; `0` = fill only |
-| `--detail` | `0.8` | local contrast, so shapes read in flat or dark images |
-| `--black` | `0.12` | tones below this stay empty: figure and ground separate |
+| `--detail` | `1.4` | local contrast, so shapes read in flat or dark images |
+| `--black` | `0.17` | tones below this stay empty: figure and ground separate |
 | `--glow` | `0.45` | phosphor bloom around the glyphs |
 | `--ghost` | `0.3` | the image, blurred and dim, under the glyphs |
 | `--vignette` | `0.35` | darker corners, so the eye goes to the center |
 | `--dither` | `0` | error diffusion between fill cells |
-| `--gamma`, `--saturation`, `--bg` | `0.7`, `1`, `0` | |
+| `--saturation` | `1.4` | glyphs are thin: their color needs a push to read as the image's |
+| `--gamma`, `--bg` | `0.7`, `0` | |
 | `--font`, `--font-size` | JetBrains Mono Nerd Font Bold, `11` | |
 
 `daemon` also takes `--mode`, `--accent`, `--draw-ms` (4000), `--afterglow-ms` (450) and

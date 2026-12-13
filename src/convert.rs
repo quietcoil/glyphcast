@@ -65,13 +65,13 @@ impl Default for Params {
             outline: 0.12,
             min_line: 6,
             dither: 0.0,
-            detail: 0.8,
-            black: 0.12,
+            detail: 1.4,
+            black: 0.17,
             gamma: 0.7,
             shape: 1.0,
-            grain: 0.12,
+            grain: 0.06,
             color: ColorMode::Color,
-            saturation: 1.0,
+            saturation: 1.4,
             bg: 0.0,
         }
     }
@@ -227,10 +227,55 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
                 }
             }
             let avg = all.map(|v| v / (cw * ch) as f32);
-            let src = if wsum > 0.5 { ink.map(|v| v / wsum) } else { avg };
-            // outlines are drawn lit, so the contour reads even across dark areas
-            let v = if mask[i] { tone[i].max(0.55 + 0.45 * edge[i].min(1.0)) } else { tone[i] };
-            Cell { glyph: choice[i], ch: g.ch, outline: mask[i], fg: to_u8(style(src, v, p)), bg: to_u8(avg.map(|c| c * p.bg)) }
+            let mut src = if wsum > 0.5 { ink.map(|v| v / wsum) } else { avg };
+            // outlines are drawn a little lit, so the contour reads even across dark areas
+            // (replaced below by the light side of the contour, when it has one)
+            let mut v = if mask[i] { tone[i].max(0.25 + 0.75 * edge[i].min(1.0)) } else { tone[i] };
+            if mask[i] {
+                // a contour parts a light side from a dark one: draw it in the light side's
+                // color and brightness (true to the image, and it still reads as a line)
+                let (mut sum_t, mut n) = (0.0f32, 0.0f32);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        sum_t += f.tone[(cy * ch + y) * f.w + cx * cw + x];
+                        n += 1.0;
+                    }
+                }
+                let mean_t = sum_t / n;
+                let (mut lc, mut lt, mut ln) = ([0.0f32; 3], 0.0f32, 0.0f32);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let j = (cy * ch + y) * f.w + cx * cw + x;
+                        if f.tone[j] >= mean_t {
+                            let px = f.rgb[j];
+                            for c in 0..3 {
+                                lc[c] += px[c];
+                            }
+                            lt += f.tone[j];
+                            ln += 1.0;
+                        }
+                    }
+                }
+                if ln > 0.0 {
+                    let light = lc.map(|c| c / ln);
+                    let lv = ((lt / ln - p.black) / (1.0 - p.black).max(1e-3)).clamp(0.0, 1.0);
+                    src = light;
+                    v = tone[i].max(lv);
+                }
+            }
+            let mut fg = style(src, v, p);
+            // the glyph already carries the tone in its ink: its color brightness should only
+            // make up the difference (ink x brightness = tone), not repeat the tone a second
+            // time, which sinks the midtones (0.5 came out as 0.34)
+            // halfway: the other half keeps the punch of a little extra contrast
+            let comp = 0.5;
+            if !mask[i] && g.density > 0.05 {
+                let b = fg[0].max(fg[1]).max(fg[2]).max(1e-4);
+                let want = (v / g.density).clamp(0.0, 1.0);
+                let nb = b + comp * (want - b);
+                fg = fg.map(|c| c / b * nb);
+            }
+            Cell { glyph: choice[i], ch: g.ch, outline: mask[i], fg: to_u8(fg), bg: to_u8(avg.map(|c| c * p.bg)) }
         })
         .collect();
     Grid { cols, rows, cells }
@@ -264,10 +309,12 @@ fn style(px: [f32; 3], v: f32, p: &Params) -> [f32; 3] {
         }
         ColorMode::Color => {
             let sat = if mx > 1e-6 { (mx - mn) / mx * p.saturation } else { 0.0 };
-            // pure hue (top channel = 1) mixed with white by saturation: tints from 8 %,
-            // full color from 38 %. Colored strokes need more light to read.
-            let k = ((sat - 0.08) / 0.30).clamp(0.0, 1.0);
-            let bright = (1.0 - k) * (0.35 + 0.65 * v) + k * (0.6 + 0.4 * v);
+            // pure hue (top channel = 1) mixed with white by saturation: only near-grays
+            // (under 5 %) are drawn gray, the rest keeps its hue. Colored strokes get a little
+            // more light to read.
+            let k = (sat / 0.05).clamp(0.0, 1.0);
+            let (g0, c0) = (0.35, 0.3);
+            let bright = (1.0 - k) * (g0 + (1.0 - g0) * v) + k * (c0 + (1.0 - c0) * v);
             std::array::from_fn(|c| {
                 let pure = if mx > 1e-6 { px[c] / mx } else { 1.0 };
                 ((1.0 - k) * white[c] + k * pure) * bright

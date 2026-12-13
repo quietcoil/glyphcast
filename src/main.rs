@@ -69,10 +69,10 @@ struct StyleArgs {
     #[arg(long, default_value_t = 0.0)]
     dither: f32,
     /// Local contrast, so shapes read in flat or dark images; 0 = off
-    #[arg(long, default_value_t = 0.8)]
+    #[arg(long, default_value_t = 1.4)]
     detail: f32,
     /// Tones below this are left empty, 0..1
-    #[arg(long, default_value_t = 0.12)]
+    #[arg(long, default_value_t = 0.17)]
     black: f32,
     #[arg(long, default_value_t = 0.7)]
     gamma: f32,
@@ -80,9 +80,10 @@ struct StyleArgs {
     #[arg(long, default_value_t = 1.0)]
     shape: f32,
     /// Tone jitter per cell: flat areas become a texture, not rows of one glyph
-    #[arg(long, default_value_t = 0.12)]
+    #[arg(long, default_value_t = 0.06)]
     grain: f32,
-    #[arg(long, default_value_t = 1.0)]
+    /// Color saturation (glyphs are thin, their color needs a push to read as the image's)
+    #[arg(long, default_value_t = 1.4)]
     saturation: f32,
     /// Fill each cell's background with its dimmed color, 0..1 (0 = black)
     #[arg(long, default_value_t = 0.0)]
@@ -162,6 +163,9 @@ struct RenderArgs {
     /// Also write the print order map of this exact grid
     #[arg(long)]
     order: Option<PathBuf>,
+    /// Also write the characters as plain text, one line per row
+    #[arg(long)]
+    txt: Option<PathBuf>,
     #[arg(long, default_value = "1920x1080")]
     size: String,
     #[command(flatten)]
@@ -241,6 +245,10 @@ fn render_cmd(a: RenderArgs) -> Result<()> {
     if let Some(op) = a.order {
         order_png(&scene).save(&op)?;
         eprintln!("order: {}  ({} outline cells)", op.display(), scene.n_outline);
+    }
+    if let Some(tp) = a.txt {
+        std::fs::write(&tp, &scene.text)?;
+        eprintln!("text: {}", tp.display());
     }
     eprintln!("grid: --cell {}x{} --offset {},{}", scene.cell.0, scene.cell.1, scene.offset.0, scene.offset.1);
     Ok(())

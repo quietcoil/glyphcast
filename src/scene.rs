@@ -68,12 +68,15 @@ pub struct Scene {
     /// Cells in print order: outline first (tracing order), then fill (rings).
     pub seq: Vec<u32>,
     pub n_outline: usize,
+    /// The characters, row by row (ASCII mode only; empty otherwise).
+    pub text: String,
 }
 
 impl Scene {
     pub fn build(img: &RgbImage, mode: Mode, w: u32, h: u32, scale: f32, style: &Style) -> Result<Self> {
         let fitted = cover(img, w, h);
         let (pixels_img, cell, offset, cols, rows, t, mask);
+        let mut text = String::new();
         match mode {
             Mode::Normal => {
                 let c = (style.line_cell * scale).round().max(1.0) as u32;
@@ -96,6 +99,12 @@ impl Scene {
                 let area = imageops::crop_imm(&fitted, offset.0, offset.1, cols * cw, rows * ch).to_image();
                 let grid = convert(&area, &atlas, cols as usize, rows as usize, &style.params);
                 mask = grid.outline_mask();
+                for (i, c) in grid.cells.iter().enumerate() {
+                    text.push(c.ch);
+                    if (i + 1) % grid.cols == 0 {
+                        text.push('\n');
+                    }
+                }
                 t = order::schedule(&mask, cols as usize, rows as usize);
                 pixels_img = light(render::png(&grid, &atlas, w, h, offset), &fitted, cw as f32, style);
             }
@@ -103,7 +112,7 @@ impl Scene {
         let mut seq: Vec<u32> = (0..cols * rows).collect();
         seq.sort_by(|&a, &b| (!mask[a as usize], t[a as usize]).partial_cmp(&(!mask[b as usize], t[b as usize])).unwrap());
         let pixels = pixels_img.pixels().map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
-        Ok(Self { mode, w, h, pixels, cell, offset, cols, seq, n_outline: mask.iter().filter(|&&m| m).count() })
+        Ok(Self { mode, w, h, pixels, cell, offset, cols, seq, n_outline: mask.iter().filter(|&&m| m).count(), text })
     }
 
     fn cell_rect(&self, c: u32) -> Rect {
