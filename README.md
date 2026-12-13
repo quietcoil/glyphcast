@@ -1,10 +1,23 @@
 # glyphcast
 
-Images to colored ASCII art, drawn the way a 3D printer prints: **outlines first, then the
-fill**. Built for [mi-shell](https://github.com/quietcoil/dotfiles)'s ASCII wallpaper, usable
-anywhere: PNG wallpaper, terminal, plain text.
+A wallpaper for Wayland that turns into colored ASCII art and **prints itself like a 3D
+printer**: the outlines are traced first, then the fill grows outward from them, with a red
+nozzle on the drawing front. It's the wallpaper printer of
+[mi-shell](https://github.com/quietcoil/dotfiles), as a standalone program.
 
-## Two layers
+```sh
+glyphcast daemon ~/Pictures/wall.jpg   # start it (wlr-layer-shell: Hyprland, Sway, niri, KDE…)
+glyphcast toggle                       # image ⇄ ASCII, printing the change
+glyphcast set ~/Pictures/other.png     # new wallpaper, printed in the current mode
+glyphcast ascii | normal | redraw | status
+glyphcast accent '#d71921'             # nozzle color (e.g. follow your theme)
+```
+
+It remembers the last wallpaper and mode (`$XDG_STATE_HOME/glyphcast/state`).
+
+## The ASCII art
+
+Two layers, like the print:
 
 | | how a cell is chosen | glyphs |
 |---|---|---|
@@ -12,25 +25,29 @@ anywhere: PNG wallpaper, terminal, plain text.
 | **fill** | every other cell, by tone, with light error diffusion so gradients keep their brightness | ` .·:-=+*#%@` |
 
 Glyphs are rasterized from the real font at the cell size, so matching happens on what is
-actually drawn. Color is sampled under each glyph's strokes, not the whole cell. The `color`
-mode keeps the hue and lets dull areas go gray.
+actually drawn. Color is sampled under each glyph's strokes. The `color` mode keeps the hue
+and lets dull areas go gray.
 
-## Print order
+## The print
 
-The same grid gives the order the art is "printed" in. A pen traces each outline, following
-the line and moving to the nearest next one. Then the fill grows outward from those lines in
-rings, at a constant pace. The map is a PNG that mi-shell's print shader reads directly:
-R,G is the 16-bit time within its phase, B is 255 on outline cells.
+The same grid that chooses the glyphs gives the order they appear in. A pen traces each
+outline, following the line and moving to the nearest next one. Then the fill grows from
+those lines in rings, at a constant pace. The plain image is printed the same way, on a
+grid of 3 px cells.
 
-## Usage
+- **Native resolution.** Each output gets its own scene, built at its real pixel size and scale.
+- **Built off the main thread.** The other mode is prepared in the background, so switching back is instant.
+- **Cheap to animate.** Each frame copies only the cells just printed plus the nozzle, and damages only that area. The CPU and GPU stay idle once the print ends.
+
+## Other commands
 
 ```sh
-glyphcast photo.jpg                          # terminal, ANSI truecolor
-glyphcast photo.jpg --animate                # ...printed live, with a red cursor
-glyphcast photo.jpg -o wall.png --order wall-order.png   # wallpaper + its print order
-glyphcast photo.jpg -o art.txt --cols 120    # plain text
-glyphcast order photo.jpg lines.png --cell 3 # print order of the plain image
+glyphcast preview wall.jpg print.gif      # record the printing (or a folder of PNG frames)
+glyphcast render wall.jpg ascii.png --order order.png   # still image + order map
+glyphcast order wall.jpg lines.png --cell 3             # order map of the plain image
 ```
+
+Style options (for `daemon`, `render` and `preview`):
 
 | option | default | |
 |---|---|---|
@@ -39,9 +56,10 @@ glyphcast order photo.jpg lines.png --cell 3 # print order of the plain image
 | `--color` | `color` | `color`, `raw`, `mono`, `red` (grays, red only where the image is red) |
 | `--outline` | `0.12` | fraction of cells that may be outline; `0` = fill only |
 | `--dither` | `0.35` | error diffusion between fill cells |
-| `--gamma`, `--saturation` | `0.7`, `1` | |
-| `--bg` | `0` | fill each cell's background with its dimmed color |
-| `--size`, `--font`, `--font-size` | `1920x1080`, JetBrainsMono Nerd Font Bold, `13` | |
+| `--gamma`, `--saturation`, `--bg` | `0.7`, `1`, `0` | |
+| `--font`, `--font-size` | JetBrainsMono Nerd Font Bold, `13` | |
+
+`daemon` also takes `--mode`, `--accent` and `--draw-ms` (default 4000).
 
 ## Build
 

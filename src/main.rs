@@ -1,48 +1,53 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use glyphcast::analyze::Field;
-use glyphcast::{convert, fill_set, line_set, order, render, Atlas, ColorMode, Params};
-use image::imageops::{self, FilterType};
+use glyphcast::daemon::{self, parse_color};
+use glyphcast::scene::{cover, Mode, Printer, Scene, Style};
+use glyphcast::{fill_set, ipc, line_set, order, ColorMode, Params};
+use image::imageops;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-/// Image to colored ASCII art, in two layers like a print: line glyphs that follow the
-/// image's contours, and a tone fill around them.
+/// ASCII-art wallpaper for Wayland that prints itself like a 3D printer: outlines first,
+/// then the fill, with a red nozzle on the drawing front.
 ///
-/// Output by extension: .png renders a wallpaper (--size), .txt is plain text, .ans is ANSI
-/// color. Without -o it prints to the terminal (--animate to watch it being printed).
+/// Start the wallpaper with `glyphcast daemon`, then drive it with `set`, `toggle`,
+/// `ascii`, `normal`.
 #[derive(Parser)]
-#[command(version, args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
-    cmd: Option<Cmd>,
-    #[command(flatten)]
-    render: RenderArgs,
+    cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print order map for a plain (non-ASCII) image, on a grid of small cells
+    /// Run the wallpaper (one background layer per output)
+    Daemon(DaemonArgs),
+    /// Print a new wallpaper in the current mode
+    Set { image: PathBuf },
+    /// Switch between the image and its ASCII version, printing it
+    Toggle,
+    /// Switch to the ASCII version
+    Ascii,
+    /// Switch to the plain image
+    Normal,
+    /// Print the current wallpaper again
+    Redraw,
+    /// Color of the nozzle, #rrggbb
+    Accent { color: String },
+    /// Mode and wallpaper of the running daemon
+    Status,
+    /// Render the ASCII version to a PNG (and its print order, for other printers)
+    Render(RenderArgs),
+    /// Print order map of the plain image, for other printers
     Order(OrderArgs),
+    /// Record the printing as a GIF (or a folder of PNG frames)
+    Preview(PreviewArgs),
 }
 
 #[derive(Args)]
-struct RenderArgs {
-    #[arg(required = true)]
-    input: Option<PathBuf>,
-    #[arg(short, long)]
-    output: Option<PathBuf>,
-    /// Also write the print order map (mi-shell) of this exact grid; .png output only
-    #[arg(long)]
-    order: Option<PathBuf>,
-    /// Canvas size for .png output, WIDTHxHEIGHT
-    #[arg(long, default_value = "1920x1080")]
-    size: String,
-    /// Columns for text/terminal output (default: terminal width)
-    #[arg(long)]
-    cols: Option<usize>,
-    /// In the terminal, print it like mi-shell does: outlines, then fill (seconds)
-    #[arg(long, num_args = 0..=1, default_missing_value = "3")]
-    animate: Option<f32>,
+struct StyleArgs {
     /// Font file (default: fc-match "JetBrainsMono Nerd Font:style=Bold", then "monospace")
     #[arg(long)]
     font: Option<PathBuf>,
@@ -56,7 +61,7 @@ struct RenderArgs {
     lines: String,
     #[arg(long, value_enum, default_value_t = ColorMode::Color)]
     color: ColorMode,
-    /// Fraction of cells that may be outline; 0 = no outline layer
+    /// Fraction of cells that may be outline in the ASCII version; 0 = fill only
     #[arg(long, default_value_t = 0.12)]
     outline: f32,
     /// Error diffusion between fill cells, 0..1
@@ -71,16 +76,70 @@ struct RenderArgs {
     bg: f32,
 }
 
+impl StyleArgs {
+    fn style(&self) -> Result<Style> {
+        let font = std::fs::read(match &self.font {
+            Some(p) => p.clone(),
+            None => find_font()?,
+        })
+        .context("cannot read the font")?;
+        Ok(Style {
+            params: Params {
+                outline: self.outline,
+                dither: self.dither,
+                gamma: self.gamma,
+                color: self.color,
+                saturation: self.saturation,
+                bg: self.bg,
+                ..Params::default()
+            },
+            font,
+            font_size: self.font_size,
+            fill: fill_set(&self.fill),
+            lines: line_set(&self.lines),
+            line_cell: 3.0,
+            line_amount: 0.14,
+        })
+    }
+}
+
+#[derive(Args)]
+struct DaemonArgs {
+    /// Wallpaper (default: the last one)
+    image: Option<PathBuf>,
+    /// Mode to start in (default: the last one)
+    #[arg(long, value_enum)]
+    mode: Option<Mode>,
+    /// Nozzle color
+    #[arg(long, default_value = "#d71921")]
+    accent: String,
+    /// How long a print takes, in milliseconds (outline + fill)
+    #[arg(long, default_value_t = 4000)]
+    draw_ms: u64,
+    #[command(flatten)]
+    style: StyleArgs,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    image: PathBuf,
+    output: PathBuf,
+    /// Also write the print order map of this exact grid
+    #[arg(long)]
+    order: Option<PathBuf>,
+    #[arg(long, default_value = "1920x1080")]
+    size: String,
+    #[command(flatten)]
+    style: StyleArgs,
+}
+
 #[derive(Args)]
 struct OrderArgs {
-    input: PathBuf,
+    image: PathBuf,
     output: PathBuf,
     /// Cell size in px: N or WxH
     #[arg(long, default_value = "3")]
     cell: String,
-    /// Grid offset in px: X,Y
-    #[arg(long, default_value = "0,0")]
-    offset: String,
     #[arg(long, default_value = "1920x1080")]
     size: String,
     /// Fraction of cells that are outline
@@ -88,111 +147,157 @@ struct OrderArgs {
     amount: f32,
 }
 
+#[derive(Args)]
+struct PreviewArgs {
+    image: PathBuf,
+    /// .gif, or a folder for PNG frames
+    output: PathBuf,
+    /// What is printed
+    #[arg(long, value_enum, default_value_t = Mode::Ascii)]
+    to: Mode,
+    #[arg(long, default_value = "960x540")]
+    size: String,
+    #[arg(long, default_value_t = 4.0)]
+    secs: f32,
+    #[arg(long, default_value_t = 20)]
+    fps: u32,
+    #[command(flatten)]
+    style: StyleArgs,
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Some(Cmd::Order(a)) => order_cmd(a),
-        None => render_cmd(cli.render),
+    match Cli::parse().cmd {
+        Cmd::Daemon(a) => daemon::run(daemon::Options {
+            style: a.style.style()?,
+            wallpaper: a.image.map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+            mode: a.mode,
+            accent: parse_color(&a.accent)?,
+            draw: Duration::from_millis(a.draw_ms),
+        }),
+        Cmd::Set { image } => {
+            let p = std::fs::canonicalize(&image).with_context(|| format!("not found: {}", image.display()))?;
+            client(&format!("set {}", p.display()))
+        }
+        Cmd::Toggle => client("toggle"),
+        Cmd::Ascii => client("ascii"),
+        Cmd::Normal => client("normal"),
+        Cmd::Redraw => client("redraw"),
+        Cmd::Accent { color } => client(&format!("accent {color}")),
+        Cmd::Status => client("status"),
+        Cmd::Render(a) => render_cmd(a),
+        Cmd::Order(a) => order_cmd(a),
+        Cmd::Preview(a) => preview_cmd(a),
     }
+}
+
+fn client(cmd: &str) -> Result<()> {
+    println!("{}", ipc::send(cmd)?);
+    Ok(())
 }
 
 fn render_cmd(a: RenderArgs) -> Result<()> {
-    let input = a.input.unwrap();
-    let font_bytes = std::fs::read(match &a.font {
-        Some(p) => p.clone(),
-        None => find_font()?,
-    })
-    .context("cannot read the font")?;
-    let atlas = Atlas::new(&font_bytes, a.font_size, &fill_set(&a.fill), &line_set(&a.lines))?;
-    let params = Params {
-        outline: a.outline,
-        dither: a.dither,
-        gamma: a.gamma,
-        color: a.color,
-        saturation: a.saturation,
-        bg: a.bg,
-        ..Params::default()
-    };
-    let img = image::open(&input).with_context(|| format!("cannot open {}", input.display()))?.to_rgb8();
-    let (cw, ch) = (atlas.cw as u32, atlas.ch as u32);
-    let ext = a.output.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(str::to_lowercase);
-
-    if ext.as_deref() == Some("png") {
-        let (w, h) = pair(&a.size, 'x')?;
-        let (cols, rows) = (w / cw, h / ch);
-        let (ox, oy) = ((w - cols * cw) / 2, (h - rows * ch) / 2);
-        // cover the canvas like a wallpaper, then keep the part the grid spans
-        let area = imageops::crop_imm(&cover(&img, w, h), ox, oy, cols * cw, rows * ch).to_image();
-        let grid = convert(&area, &atlas, cols as usize, rows as usize, &params);
-        let out = a.output.unwrap();
-        render::png(&grid, &atlas, w, h, (ox, oy)).save(&out)?;
-        eprintln!("saved: {}", out.display());
-        if let Some(op) = a.order {
-            let mask = grid.outline_mask();
-            let t = order::schedule(&mask, grid.cols, grid.rows);
-            order::to_png(&t, &mask, grid.cols, grid.rows, (cw, ch), (w, h), (ox, oy)).save(&op)?;
-            eprintln!("order: {}  ({} outline cells)", op.display(), mask.iter().filter(|&&m| m).count());
-        }
-        eprintln!("grid: --cell {cw}x{ch} --offset {ox},{oy}");
-        return Ok(());
+    let (w, h) = pair(&a.size, 'x')?;
+    let img = open(&a.image)?;
+    let scene = Scene::build(&img, Mode::Ascii, w, h, 1.0, &a.style.style()?)?;
+    to_image(&scene.pixels, w, h).save(&a.output)?;
+    eprintln!("saved: {}", a.output.display());
+    if let Some(op) = a.order {
+        order_png(&scene).save(&op)?;
+        eprintln!("order: {}  ({} outline cells)", op.display(), scene.n_outline);
     }
-    if a.order.is_some() {
-        bail!("--order needs a .png output");
-    }
-
-    let term = terminal_size::terminal_size().map(|(w, h)| (w.0 as usize, h.0 as usize));
-    let aspect = img.height() as f32 / img.width() as f32 * cw as f32 / ch as f32;
-    let mut cols = a.cols.or(term.map(|t| t.0)).unwrap_or(100).max(1);
-    // the animation draws in place: it has to fit the screen
-    if let (Some(_), Some((_, th))) = (a.animate, term) {
-        cols = cols.min(((th.saturating_sub(1)) as f32 / aspect) as usize).max(1);
-    }
-    let rows = ((cols as f32 * aspect).round() as usize).max(1);
-    let fitted = imageops::resize(&img, cols as u32 * cw, rows as u32 * ch, FilterType::Lanczos3);
-    let grid = convert(&fitted, &atlas, cols, rows, &params);
-    let with_bg = a.bg > 0.0;
-    match (ext.as_deref(), &a.output) {
-        (Some("txt"), Some(p)) => std::fs::write(p, render::text(&grid))?,
-        (_, Some(p)) => std::fs::write(p, render::ansi(&grid, with_bg))?,
-        (_, None) => match a.animate {
-            Some(secs) => {
-                let t = order::schedule(&grid.outline_mask(), cols, rows);
-                render::animate(&grid, &t, secs, with_bg)?
-            }
-            None => print!("{}", render::ansi(&grid, with_bg)),
-        },
-    }
+    eprintln!("grid: --cell {}x{} --offset {},{}", scene.cell.0, scene.cell.1, scene.offset.0, scene.offset.1);
     Ok(())
 }
 
-/// The order map of the plain image (mi-shell's normal mode), same format as the ASCII one.
+/// The order map in the format mi-shell's print.frag reads, rebuilt from the scene.
+fn order_png(s: &Scene) -> image::RgbaImage {
+    let n = s.seq.len();
+    let rows = n as u32 / s.cols;
+    let (mut t, mut mask) = (vec![0.0f32; n], vec![false; n]);
+    let nf = (n - s.n_outline).max(2) - 1;
+    for (k, &c) in s.seq.iter().enumerate() {
+        let c = c as usize;
+        if k < s.n_outline {
+            mask[c] = true;
+            t[c] = k as f32 / (s.n_outline.max(2) - 1) as f32;
+        } else {
+            t[c] = (k - s.n_outline) as f32 / nf as f32;
+        }
+    }
+    order::to_png(&t, &mask, s.cols as usize, rows as usize, s.cell, (s.w, s.h), s.offset)
+}
+
 fn order_cmd(a: OrderArgs) -> Result<()> {
     let (w, h) = pair(&a.size, 'x')?;
-    let (gw, gh) = if a.cell.contains('x') { pair(&a.cell, 'x')? } else { let n = a.cell.parse()?; (n, n) };
-    let (ox, oy) = pair(&a.offset, ',')?;
-    let (cols, rows) = ((w - ox) / gw, (h - oy) / gh);
-    let img = image::open(&a.input).with_context(|| format!("cannot open {}", a.input.display()))?.to_rgb8();
-    let area = imageops::crop_imm(&cover(&img, w, h), ox, oy, cols * gw, rows * gh).to_image();
-    let f = Field::new(&area, 1.0, false, 1.5);
+    let (gw, gh) = if a.cell.contains('x') {
+        pair(&a.cell, 'x')?
+    } else {
+        let n = a.cell.parse()?;
+        (n, n)
+    };
+    let (cols, rows) = (w / gw, h / gh);
+    let area = imageops::crop_imm(&cover(&open(&a.image)?, w, h), 0, 0, cols * gw, rows * gh).to_image();
+    let f = glyphcast::analyze::Field::new(&area, 1.0, false, 1.5);
     let edge = f.cell_mean(&f.edge, cols as usize, rows as usize, gw as usize, gh as usize);
     let mask = order::outline_mask(&edge, cols as usize, rows as usize, a.amount, 6);
     let t = order::schedule(&mask, cols as usize, rows as usize);
-    order::to_png(&t, &mask, cols as usize, rows as usize, (gw, gh), (w, h), (ox, oy)).save(&a.output)?;
+    order::to_png(&t, &mask, cols as usize, rows as usize, (gw, gh), (w, h), (0, 0)).save(&a.output)?;
     eprintln!("saved: {}  ({} outline cells, grid {cols}x{rows})", a.output.display(), mask.iter().filter(|&&m| m).count());
     Ok(())
+}
+
+/// Prints `to` over the other mode, like a Super+W in mi-shell, and records it.
+fn preview_cmd(a: PreviewArgs) -> Result<()> {
+    let (w, h) = pair(&a.size, 'x')?;
+    let style = a.style.style()?;
+    let img = open(&a.image)?;
+    let from = Scene::build(&img, a.to.other(), w, h, 1.0, &style)?;
+    let to = Arc::new(Scene::build(&img, a.to, w, h, 1.0, &style)?);
+    let mut canvas = from.pixels.clone();
+    let mut printer = Printer::new(to, 0xd71921);
+    let frames = (a.secs * a.fps as f32).ceil() as usize;
+    let gif = a.output.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let mut enc = if gif {
+        let f = std::fs::File::create(&a.output)?;
+        let mut e = image::codecs::gif::GifEncoder::new_with_speed(f, 20);
+        e.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+        Some(e)
+    } else {
+        std::fs::create_dir_all(&a.output)?;
+        None
+    };
+    // a still moment before and after, so the loop reads
+    let hold = a.fps as usize / 2;
+    for f in 0..frames + 2 * hold + 1 {
+        let p = (f.saturating_sub(hold)) as f32 / frames as f32;
+        printer.step(&mut canvas, p.min(1.0));
+        let rgba = image::DynamicImage::ImageRgb8(to_image(&canvas, w, h)).to_rgba8();
+        match &mut enc {
+            Some(e) => {
+                let delay = image::Delay::from_saturating_duration(Duration::from_millis(1000 / a.fps as u64));
+                e.encode_frame(image::Frame::from_parts(rgba, 0, 0, delay))?;
+            }
+            None => rgba.save(a.output.join(format!("{f:04}.png")))?,
+        }
+    }
+    eprintln!("saved: {}", a.output.display());
+    Ok(())
+}
+
+fn to_image(px: &[u32], w: u32, h: u32) -> image::RgbImage {
+    image::RgbImage::from_fn(w, h, |x, y| {
+        let [_, r, g, b] = px[(y * w + x) as usize].to_be_bytes();
+        image::Rgb([r, g, b])
+    })
+}
+
+fn open(p: &PathBuf) -> Result<image::RgbImage> {
+    Ok(image::open(p).with_context(|| format!("cannot open {}", p.display()))?.to_rgb8())
 }
 
 fn pair(s: &str, sep: char) -> Result<(u32, u32)> {
     let (a, b) = s.split_once(sep).with_context(|| format!("expected two numbers separated by '{sep}': {s}"))?;
     Ok((a.trim().parse()?, b.trim().parse()?))
-}
-
-/// Scale to cover `w` x `h` and crop the center (like CSS `object-fit: cover`).
-fn cover(img: &image::RgbImage, w: u32, h: u32) -> image::RgbImage {
-    let k = (w as f32 / img.width() as f32).max(h as f32 / img.height() as f32);
-    let (sw, sh) = (((img.width() as f32 * k).ceil() as u32).max(w), ((img.height() as f32 * k).ceil() as u32).max(h));
-    let scaled = imageops::resize(img, sw, sh, FilterType::Lanczos3);
-    imageops::crop_imm(&scaled, (sw - w) / 2, (sh - h) / 2, w, h).to_image()
 }
 
 fn find_font() -> Result<PathBuf> {
