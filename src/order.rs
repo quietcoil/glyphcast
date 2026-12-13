@@ -7,23 +7,62 @@
 //!   B    255 if the cell is outline
 //!   outside the grid: (255, 255, 0), drawn last
 
+use crate::analyze::CellEdges;
 use image::{Rgba, RgbaImage};
 use std::collections::{BinaryHeap, VecDeque};
 
 const N8: [(isize, isize); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
 
-/// Outline cells: the `amount` fraction with the strongest edges, in connected lines of at
-/// least `min_len` cells (shorter ones are specks). Border cells never count: the image's
-/// edge isn't a contour.
-pub fn outline_mask(edge: &[f32], cols: usize, rows: usize, amount: f32, min_len: usize) -> Vec<bool> {
-    let inner: Vec<f32> = (0..cols * rows)
-        .filter(|&i| !border(i % cols, i / cols, cols, rows))
-        .map(|i| edge[i])
+/// Outline cells, Canny-style on the cell grid:
+/// 1. thin: a cell stays only if its edge is at least as strong as both neighbours across
+///    the edge (along the gradient), so a contour is one cell wide, not a band
+/// 2. hysteresis: cells above the strong threshold (the `amount` fraction) start lines,
+///    which then extend through cells above half of it, so strokes stay long and connected
+/// 3. lines shorter than `min_len` cells are dropped (specks)
+///
+/// Border cells never count: the image's edge isn't a contour.
+pub fn outline_mask(e: &CellEdges, cols: usize, rows: usize, amount: f32, min_len: usize) -> Vec<bool> {
+    let n = cols * rows;
+    let at = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= cols as isize || y >= rows as isize { 0.0 } else { e.mag[y as usize * cols + x as usize] }
+    };
+    let thin: Vec<bool> = (0..n)
+        .map(|i| {
+            let (x, y) = ((i % cols) as isize, (i / cols) as isize);
+            if border(x as usize, y as usize, cols, rows) {
+                return false;
+            }
+            // gradient direction to one of 4 neighbour pairs (y grows downward)
+            let a = e.angle[i].to_degrees();
+            let (dx, dy) = if a.abs() < 22.5 {
+                (1, 0)
+            } else if a.abs() > 67.5 {
+                (0, 1)
+            } else if a > 0.0 {
+                (1, 1)
+            } else {
+                (1, -1)
+            };
+            let m = e.mag[i];
+            m >= at(x + dx, y + dy) && m >= at(x - dx, y - dy)
+        })
         .collect();
-    let thr = crate::analyze::percentile(&inner, 1.0 - amount).max(0.05);
-    let mut mask: Vec<bool> = (0..cols * rows)
-        .map(|i| edge[i] > thr && !border(i % cols, i / cols, cols, rows))
-        .collect();
+    let kept: Vec<f32> = (0..n).filter(|&i| thin[i]).map(|i| e.mag[i]).collect();
+    // `amount` is a share of all cells; thinning keeps fewer, so take it from those kept
+    let share = (amount * n as f32 / kept.len().max(1) as f32).min(1.0);
+    let hi = crate::analyze::percentile(&kept, 1.0 - share * 0.6).max(0.05);
+    let lo = hi * 0.5;
+    let mut mask = vec![false; n];
+    let mut q: VecDeque<usize> = (0..n).filter(|&i| thin[i] && e.mag[i] >= hi).collect();
+    q.iter().for_each(|&i| mask[i] = true);
+    while let Some(c) = q.pop_front() {
+        for (nb, _) in neighbours(c, cols, rows) {
+            if !mask[nb] && thin[nb] && e.mag[nb] >= lo {
+                mask[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
     for comp in components(&mask, cols, rows) {
         if comp.len() < min_len {
             comp.iter().for_each(|&i| mask[i] = false);

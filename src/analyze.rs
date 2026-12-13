@@ -12,6 +12,17 @@ pub struct Field {
     pub tone: Vec<f32>,
     /// Edge strength 0..1 (gradient of the blurred tone, 1 = the 99th percentile).
     pub edge: Vec<f32>,
+    /// The gradient itself (Sobel on the blurred tone), for edge directions.
+    pub gx: Vec<f32>,
+    pub gy: Vec<f32>,
+}
+
+/// Per cell: edge strength and the direction of the gradient across it.
+pub struct CellEdges {
+    pub mag: Vec<f32>,
+    /// Gradient angle, radians (-pi/2..pi/2), from the structure tensor: the dominant
+    /// direction in the cell, robust to noise and to the two signs of a line's sides.
+    pub angle: Vec<f32>,
 }
 
 impl Field {
@@ -32,22 +43,46 @@ impl Field {
         tone.par_iter_mut().for_each(|v| *v = ((*v - lo) / span).clamp(0.0, 1.0).powf(gamma));
 
         let soft = gaussian(&tone, w, h, blur);
-        let mut edge: Vec<f32> = (0..w * h)
+        let (gx, gy): (Vec<f32>, Vec<f32>) = (0..w * h)
             .into_par_iter()
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
-                    return 0.0;
+                    return (0.0, 0.0);
                 }
                 let p = |dx: isize, dy: isize| soft[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
                 let gx = p(1, -1) + 2.0 * p(1, 0) + p(1, 1) - p(-1, -1) - 2.0 * p(-1, 0) - p(-1, 1);
                 let gy = p(-1, 1) + 2.0 * p(0, 1) + p(1, 1) - p(-1, -1) - 2.0 * p(0, -1) - p(1, -1);
-                (gx * gx + gy * gy).sqrt()
+                (gx, gy)
             })
-            .collect();
+            .unzip();
+        let mut edge: Vec<f32> = gx.par_iter().zip(&gy).map(|(a, b)| (a * a + b * b).sqrt()).collect();
         let top = percentile(&edge, 0.99).max(1e-6);
         edge.par_iter_mut().for_each(|v| *v = (*v / top).min(1.0));
-        Self { w, h, rgb, tone, edge }
+        Self { w, h, rgb, tone, edge, gx, gy }
+    }
+
+    /// Edge strength and direction of each `cw` x `ch` cell.
+    pub fn cell_edges(&self, cols: usize, rows: usize, cw: usize, ch: usize) -> CellEdges {
+        let (mag, angle) = (0..cols * rows)
+            .into_par_iter()
+            .map(|i| {
+                let (cx, cy) = (i % cols, i / cols);
+                let (mut m, mut jxx, mut jyy, mut jxy) = (0.0, 0.0, 0.0, 0.0);
+                for y in 0..ch {
+                    let row = (cy * ch + y) * self.w + cx * cw;
+                    for k in row..row + cw {
+                        let (a, b) = (self.gx[k], self.gy[k]);
+                        m += self.edge[k];
+                        jxx += a * a;
+                        jyy += b * b;
+                        jxy += a * b;
+                    }
+                }
+                (m / (cw * ch) as f32, 0.5 * (2.0 * jxy).atan2(jxx - jyy))
+            })
+            .unzip();
+        CellEdges { mag, angle }
     }
 
     /// Mean of `buf` over each `cw` x `ch` cell of a `cols` x `rows` grid at (0, 0).
@@ -79,7 +114,7 @@ pub fn percentile(v: &[f32], q: f32) -> f32 {
 }
 
 /// Separable gaussian blur with clamped borders.
-fn gaussian(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+pub fn gaussian(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     if sigma <= 0.0 {
         return src.to_vec();
     }

@@ -21,19 +21,22 @@ Two layers, like the print:
 
 | | how a cell is chosen | glyphs |
 |---|---|---|
-| **outline** | the strongest edges of the image, in connected lines; each cell gets the glyph whose shape best correlates with the edge running through it | `- _ \| / \ ( ) < >` |
-| **fill** | every other cell, by tone, with light error diffusion so gradients keep their brightness | ` .·:-=+*#%@` |
+| **outline** | the image's contours, found like Canny on the cell grid: edge direction from the structure tensor, thinned to one cell, joined by hysteresis into long strokes. Each cell gets the glyph whose shape best correlates with the edge running through it | `- _ \| / \ ( ) < >` |
+| **fill** | every other cell, by tone, after local contrast (so shapes read in flat or dark images) and a black point (so dark areas rest) | ` .·:-=+*#%@` |
 
 Glyphs are rasterized from the real font at the cell size, so matching happens on what is
 actually drawn. Color is sampled under each glyph's strokes. The `color` mode keeps the hue
-and lets dull areas go gray.
+and lets dull areas go gray. Then it is lit like a screen: a phosphor glow around the glyphs,
+and the image itself, blurred and dim, underneath.
 
 ## The print
 
 The same grid that chooses the glyphs gives the order they appear in. A pen traces each
 outline, following the line and moving to the nearest next one. Then the fill grows from
 those lines in rings, at a constant pace. The plain image is printed the same way, on a
-grid of 3 px cells.
+grid of 3 px cells. Every printed cell lights up in the accent color and cools down to its
+own, like phosphor; the pen tracing the outlines leaves a short solid cursor. At login the
+wallpaper prints itself from black.
 
 - **Native resolution.** Each output gets its own scene, built at its real pixel size and scale.
 - **Built off the main thread.** The other mode is prepared in the background, so switching back is instant.
@@ -54,12 +57,16 @@ Style options (for `daemon`, `render` and `preview`):
 | `--fill` | `ramp` | `ramp`, `dense`, `blocks`, `dots`, or literal characters |
 | `--lines` | `lines` | `lines`, `rich`, `box`, `none`, or literal characters |
 | `--color` | `color` | `color`, `raw`, `mono`, `red` (grays, red only where the image is red) |
-| `--outline` | `0.12` | fraction of cells that may be outline; `0` = fill only |
-| `--dither` | `0.35` | error diffusion between fill cells |
+| `--outline` | `0.12` | share of cells that may be outline; `0` = fill only |
+| `--detail` | `0.8` | local contrast, so shapes read in flat or dark images |
+| `--black` | `0.12` | tones below this stay empty: figure and ground separate |
+| `--glow` | `0.45` | phosphor bloom around the glyphs |
+| `--ghost` | `0.12` | the image, blurred and dim, under the glyphs |
+| `--dither` | `0` | error diffusion between fill cells (`0`: clean bands of tone) |
 | `--gamma`, `--saturation`, `--bg` | `0.7`, `1`, `0` | |
 | `--font`, `--font-size` | JetBrainsMono Nerd Font Bold, `13` | |
 
-`daemon` also takes `--mode`, `--accent` and `--draw-ms` (default 4000).
+`daemon` also takes `--mode`, `--accent`, `--draw-ms` (4000), `--afterglow-ms` (450) and `--no-intro`.
 
 ## Build
 

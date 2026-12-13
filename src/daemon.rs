@@ -41,6 +41,10 @@ pub struct Options {
     pub mode: Option<Mode>,
     pub accent: u32,
     pub draw: Duration,
+    /// How long a printed cell glows in the accent before settling.
+    pub afterglow: Duration,
+    /// Print the wallpaper at startup too, from black.
+    pub intro: bool,
 }
 
 enum Msg {
@@ -70,6 +74,9 @@ fn slot(m: Mode) -> usize {
     m as usize
 }
 
+/// The last decoded wallpaper, shared by the build threads.
+type ImageCache = Arc<Mutex<Option<(PathBuf, Arc<RgbImage>)>>>;
+
 struct App {
     registry: RegistryState,
     outputs: OutputState,
@@ -81,12 +88,14 @@ struct App {
     tx: channel::Sender<Msg>,
     screens: Vec<Screen>,
     style: Arc<Style>,
-    image: Arc<Mutex<Option<(PathBuf, Arc<RgbImage>)>>>,
+    image: ImageCache,
     wallpaper: Option<PathBuf>,
     mode: Mode,
     gen: u64,
     accent: u32,
     draw: Duration,
+    afterglow: Duration,
+    intro: bool,
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -135,6 +144,8 @@ pub fn run(opts: Options) -> Result<()> {
         gen: 0,
         accent: opts.accent,
         draw: opts.draw,
+        afterglow: opts.afterglow,
+        intro: opts.intro,
     };
     app.save();
     loop {
@@ -234,7 +245,8 @@ impl App {
 
     /// Brings screen `i` to the current (wallpaper, mode): prints it if built, else builds it.
     fn show(&mut self, i: usize) {
-        let (gen, mode, accent) = (self.gen, self.mode, self.accent);
+        let (gen, mode, accent, intro) = (self.gen, self.mode, self.accent, self.intro);
+        let afterglow = self.afterglow.as_secs_f32() / self.draw.as_secs_f32().max(1e-3);
         let s = &mut self.screens[i];
         if !s.configured || self.wallpaper.is_none() || s.shown == Some((gen, mode)) {
             return;
@@ -247,12 +259,13 @@ impl App {
         s.shown = Some((gen, mode));
         // a print in progress is finished at once: the new one starts from a whole picture
         if let Some((mut p, _)) = s.printer.take() {
-            p.step(&mut s.canvas, 1.0);
+            p.finish(&mut s.canvas);
         }
-        let mut p = Printer::new(scene, accent);
-        if first {
-            p.step(&mut s.canvas, 1.0); // at startup the wallpaper just appears
+        let mut p = Printer::new(scene, accent, afterglow);
+        if first && !intro {
+            p.finish(&mut s.canvas);
         } else {
+            // at startup (intro) it prints itself from black
             s.printer = Some((p, Instant::now()));
         }
         self.draw(i);
@@ -306,7 +319,7 @@ impl App {
             },
         };
         if let Some(bytes) = self.pool.canvas(&buf) {
-            for (dst, px) in bytes.chunks_exact_mut(4).zip(&s.canvas) {
+            for (dst, px) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&s.canvas) {
                 dst.copy_from_slice(&px.to_le_bytes());
             }
         }
@@ -324,7 +337,7 @@ impl App {
     }
 }
 
-fn load(cache: &Mutex<Option<(PathBuf, Arc<RgbImage>)>>, path: &PathBuf) -> Result<Arc<RgbImage>> {
+fn load(cache: &ImageCache, path: &PathBuf) -> Result<Arc<RgbImage>> {
     let mut c = cache.lock().unwrap();
     if let Some((p, img)) = c.as_ref() {
         if p == path {

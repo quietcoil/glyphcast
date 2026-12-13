@@ -33,6 +33,11 @@ pub struct Params {
     pub min_line: usize,
     /// Fraction of the tone error passed on to the neighbours (0 = none).
     pub dither: f32,
+    /// Local contrast: how much each cell's tone is pushed away from its surroundings
+    /// (a blur a few cells wide), so shapes read even in flat, dark or washed-out images.
+    pub detail: f32,
+    /// Tones below this become empty cells: figure and ground separate, dark areas rest.
+    pub black: f32,
     pub gamma: f32,
     pub color: ColorMode,
     /// Multiplies saturation before coloring.
@@ -43,7 +48,17 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Self {
-        Self { outline: 0.12, min_line: 6, dither: 0.35, gamma: 0.7, color: ColorMode::Color, saturation: 1.0, bg: 0.0 }
+        Self {
+            outline: 0.12,
+            min_line: 6,
+            dither: 0.0,
+            detail: 0.8,
+            black: 0.12,
+            gamma: 0.7,
+            color: ColorMode::Color,
+            saturation: 1.0,
+            bg: 0.0,
+        }
     }
 }
 
@@ -78,11 +93,12 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
     assert_eq!((img.width() as usize, img.height() as usize), (cols * cw, rows * ch));
     // edges on a blur scaled to the cell: one stroke per contour, not one per pixel of texture
     let f = Field::new(img, p.gamma, p.color != ColorMode::Mono, cw as f32 / 5.0);
-    let tone = f.cell_mean(&f.tone, cols, rows, cw, ch);
-    let edge = f.cell_mean(&f.edge, cols, rows, cw, ch);
+    let tone = shape_tone(f.cell_mean(&f.tone, cols, rows, cw, ch), cols, rows, p);
+    let edges = f.cell_edges(cols, rows, cw, ch);
+    let edge = &edges.mag;
     let lines: Vec<usize> = (0..atlas.glyphs.len()).filter(|&g| atlas.glyphs[g].line).collect();
     let mask = if p.outline > 0.0 && !lines.is_empty() {
-        order::outline_mask(&edge, cols, rows, p.outline, p.min_line)
+        order::outline_mask(&edges, cols, rows, p.outline, p.min_line)
     } else {
         vec![false; cols * rows]
     };
@@ -158,6 +174,17 @@ pub fn convert(img: &RgbImage, atlas: &Atlas, cols: usize, rows: usize, p: &Para
         })
         .collect();
     Grid { cols, rows, cells }
+}
+
+/// Cell tones: local contrast against a blur ~3 cells wide, then the black point.
+fn shape_tone(mut tone: Vec<f32>, cols: usize, rows: usize, p: &Params) -> Vec<f32> {
+    if p.detail > 0.0 {
+        let base = crate::analyze::gaussian(&tone, cols, rows, 3.0);
+        tone.iter_mut().zip(&base).for_each(|(t, b)| *t += p.detail * (*t - b));
+    }
+    let span = (1.0 - p.black).max(1e-3);
+    tone.iter_mut().for_each(|t| *t = ((*t - p.black) / span).clamp(0.0, 1.0));
+    tone
 }
 
 fn style(px: [f32; 3], v: f32, p: &Params) -> [f32; 3] {

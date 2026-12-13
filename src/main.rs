@@ -64,9 +64,15 @@ struct StyleArgs {
     /// Fraction of cells that may be outline in the ASCII version; 0 = fill only
     #[arg(long, default_value_t = 0.12)]
     outline: f32,
-    /// Error diffusion between fill cells, 0..1
-    #[arg(long, default_value_t = 0.35)]
+    /// Error diffusion between fill cells, 0..1 (0: clean bands of tone)
+    #[arg(long, default_value_t = 0.0)]
     dither: f32,
+    /// Local contrast, so shapes read in flat or dark images; 0 = off
+    #[arg(long, default_value_t = 0.8)]
+    detail: f32,
+    /// Tones below this are left empty, 0..1
+    #[arg(long, default_value_t = 0.12)]
+    black: f32,
     #[arg(long, default_value_t = 0.7)]
     gamma: f32,
     #[arg(long, default_value_t = 1.0)]
@@ -74,6 +80,12 @@ struct StyleArgs {
     /// Fill each cell's background with its dimmed color, 0..1 (0 = black)
     #[arg(long, default_value_t = 0.0)]
     bg: f32,
+    /// Phosphor glow around the glyphs, 0 = none
+    #[arg(long, default_value_t = 0.45)]
+    glow: f32,
+    /// The image, blurred and dim, under the glyphs; 0 = pure black
+    #[arg(long, default_value_t = 0.12)]
+    ghost: f32,
 }
 
 impl StyleArgs {
@@ -87,6 +99,8 @@ impl StyleArgs {
             params: Params {
                 outline: self.outline,
                 dither: self.dither,
+                detail: self.detail,
+                black: self.black,
                 gamma: self.gamma,
                 color: self.color,
                 saturation: self.saturation,
@@ -99,6 +113,8 @@ impl StyleArgs {
             lines: line_set(&self.lines),
             line_cell: 3.0,
             line_amount: 0.14,
+            glow: self.glow,
+            ghost: self.ghost,
         })
     }
 }
@@ -116,6 +132,12 @@ struct DaemonArgs {
     /// How long a print takes, in milliseconds (outline + fill)
     #[arg(long, default_value_t = 4000)]
     draw_ms: u64,
+    /// How long each printed cell glows in the accent before settling, in milliseconds
+    #[arg(long, default_value_t = 450)]
+    afterglow_ms: u64,
+    /// Show the wallpaper at once at startup instead of printing it
+    #[arg(long)]
+    no_intro: bool,
     #[command(flatten)]
     style: StyleArgs,
 }
@@ -173,6 +195,8 @@ fn main() -> Result<()> {
             mode: a.mode,
             accent: parse_color(&a.accent)?,
             draw: Duration::from_millis(a.draw_ms),
+            afterglow: Duration::from_millis(a.afterglow_ms),
+            intro: !a.no_intro,
         }),
         Cmd::Set { image } => {
             let p = std::fs::canonicalize(&image).with_context(|| format!("not found: {}", image.display()))?;
@@ -238,8 +262,8 @@ fn order_cmd(a: OrderArgs) -> Result<()> {
     let (cols, rows) = (w / gw, h / gh);
     let area = imageops::crop_imm(&cover(&open(&a.image)?, w, h), 0, 0, cols * gw, rows * gh).to_image();
     let f = glyphcast::analyze::Field::new(&area, 1.0, false, 1.5);
-    let edge = f.cell_mean(&f.edge, cols as usize, rows as usize, gw as usize, gh as usize);
-    let mask = order::outline_mask(&edge, cols as usize, rows as usize, a.amount, 6);
+    let edges = f.cell_edges(cols as usize, rows as usize, gw as usize, gh as usize);
+    let mask = order::outline_mask(&edges, cols as usize, rows as usize, a.amount, 6);
     let t = order::schedule(&mask, cols as usize, rows as usize);
     order::to_png(&t, &mask, cols as usize, rows as usize, (gw, gh), (w, h), (0, 0)).save(&a.output)?;
     eprintln!("saved: {}  ({} outline cells, grid {cols}x{rows})", a.output.display(), mask.iter().filter(|&&m| m).count());
@@ -254,8 +278,9 @@ fn preview_cmd(a: PreviewArgs) -> Result<()> {
     let from = Scene::build(&img, a.to.other(), w, h, 1.0, &style)?;
     let to = Arc::new(Scene::build(&img, a.to, w, h, 1.0, &style)?);
     let mut canvas = from.pixels.clone();
-    let mut printer = Printer::new(to, 0xd71921);
-    let frames = (a.secs * a.fps as f32).ceil() as usize;
+    let afterglow = 0.45 / a.secs;
+    let mut printer = Printer::new(to, 0xd71921, afterglow);
+    let frames = (a.secs * (1.0 + afterglow) * a.fps as f32).ceil() as usize;
     let gif = a.output.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     let mut enc = if gif {
         let f = std::fs::File::create(&a.output)?;
@@ -269,8 +294,8 @@ fn preview_cmd(a: PreviewArgs) -> Result<()> {
     // a still moment before and after, so the loop reads
     let hold = a.fps as usize / 2;
     for f in 0..frames + 2 * hold + 1 {
-        let p = (f.saturating_sub(hold)) as f32 / frames as f32;
-        printer.step(&mut canvas, p.min(1.0));
+        let p = (f.saturating_sub(hold)) as f32 / frames as f32 * (1.0 + afterglow);
+        printer.step(&mut canvas, p.min(1.0 + afterglow));
         let rgba = image::DynamicImage::ImageRgb8(to_image(&canvas, w, h)).to_rgba8();
         match &mut enc {
             Some(e) => {
